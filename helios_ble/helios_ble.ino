@@ -19,7 +19,7 @@
  *         n = 중립(차렷)
  *         t = 양발을 바닥에 두고 발목 확인 (로봇 오른쪽 → 중앙 → 왼쪽 → 중앙)
  *         w = 전진 (오른발을 내딛고 왼발 모으기)
- *         b = 후진 (오른발을 뒤로 딛고 왼발 모으기)
+ *         b = 후진 (왼발을 뒤로 딛고 오른발 모으기)
  *         d = 로봇 오른쪽 옆걸음
  *         l = 로봇 왼쪽 옆걸음 (소문자 L)
  *         r = 제자리 회전
@@ -109,16 +109,16 @@ const int limitMax[NUM_SERVOS] = {
 #define GAIT_TRANSITION_MS 400  // 차렷↔얕은 굽힘 전환
 #define WALK_KNEE     12   // 양발 지지 시 홈 기준 굽힘량
 #define WALK_THIGH     6
-#define WALK_LIFT_KNEE 25  // 발을 들 때의 총 굽힘량
-#define WALK_STRIDE    6
-#define WALK_LEAN      6
-#define ANKLE_ROLL     3   // 좌우 기울기 보정량. 0이면 발목은 홈 유지
+#define WALK_LIFT_KNEE 30  // 발을 들 때의 총 굽힘량
+#define WALK_STRIDE   11   // 전후진 허벅지 이동량
+#define SIDE_SPREAD    3   // 옆걸음 중에만 한쪽당 3도 벌림
+#define ANKLE_ROLL     8   // 좌우 기울기 보정량. 0이면 발목은 홈 유지
 // 로봇 오른쪽으로 몸을 기울일 때 각 서보의 증감 방향. t로 확인 후 개별 반전 가능
 #define R_ROLL_DIR   (+1)  // 11번, 홈 100도
 #define L_ROLL_DIR   (+1)  // 15번, 홈 85도
 #define WALK_PHASE_MS  20  // 한 발 5+4+6+5 = 20단위 (400ms)
 
-#define HIP_BIAS       8   // 보행과 회전의 고관절 기본 벌림
+#define TURN_HIP_BIAS       8   // 회전 동작 전용
 #define LEAN_DIR     (+1)
 
 // 기존 회전 동작 전용
@@ -244,16 +244,16 @@ void testAnkles() {
 // 좌우 기울기와 다리 벌림을 동시에 적용한다. 양수 기울기는 로봇 오른쪽.
 void setHips(int lean, int spread) {
   int shift = lean * LEAN_DIR;
-  writeAngle(CH_R_HIP, neutral[CH_R_HIP] + HIP_BIAS + spread + shift);
-  writeAngle(CH_L_HIP, neutral[CH_L_HIP] - HIP_BIAS - spread + shift);
+  writeAngle(CH_R_HIP, neutral[CH_R_HIP] + spread + shift);
+  writeAngle(CH_L_HIP, neutral[CH_L_HIP] - spread + shift);
 }
 void legLean(int amt) {
-  setHips(amt, 0);
+  setHips(amt, TURN_HIP_BIAS);
 }
 // 한 다리 옆으로 벌리기(고관절). out>0 = 바깥쪽 (옆걸음용)
 void legSplay(bool R, int out) {
   int ch = R ? CH_R_HIP : CH_L_HIP;
-  writeAngle(ch, neutral[ch] + (R ? +(HIP_BIAS+out) : -(HIP_BIAS+out)));
+  writeAngle(ch, neutral[ch] + (R ? +(TURN_HIP_BIAS+out) : -(TURN_HIP_BIAS+out)));
 }
 
 // ---------- 크라우치(앉은) 기본 자세 ----------
@@ -267,7 +267,7 @@ void crouch() {
 // 전후진(dir=+1/-1) 또는 옆걸음(dir=0). 첫발로 벌린 보폭은 두 번째 발로 닫는다.
 bool walkStep(bool swingR, int dir, bool closing) {
   const int support = swingR ? -1 : 1;
-  const int sideSpread = dir == 0 ? WALK_STRIDE / 2 : 0;
+  const int sideSpread = dir == 0 ? SIDE_SPREAD : 0;
   const int before = closing ? sideSpread : 0;
   const int after = closing ? 0 : sideSpread;
   const int stride = closing ? 0 : dir * WALK_STRIDE;
@@ -276,19 +276,18 @@ bool walkStep(bool swingR, int dir, bool closing) {
   const int startThigh = WALK_THIGH - (closing ? dir * WALK_STRIDE / 2 : 0);
 
   // 100ms: 양발이 닿은 상태에서 지지할 다리 쪽으로 이동
-  setHips(support * WALK_LEAN * 2 / 3, before);
+  setHips(0, before);  // 좌우 체중 이동은 발목으로만 수행
   ankleRoll(support * ANKLE_ROLL * 2 / 3);
   if (!gaitMove(5 * WALK_PHASE_MS)) return false;
 
   // 80ms: 기울기를 마저 늘리며 반대쪽 발을 든다.
-  setHips(support * WALK_LEAN, before);
   ankleRoll(support * ANKLE_ROLL);
   legKnee(swingR, WALK_LIFT_KNEE);
   legThigh(swingR, startThigh + liftThigh);
   if (!gaitMove(4 * WALK_PHASE_MS)) return false;
 
   // 120ms: 발을 든 채 두 허벅지를 함께 움직이거나 옆걸음 폭을 바꾼다.
-  setHips(support * WALK_LEAN, after);
+  setHips(0, after);
   legThigh(swingR, WALK_THIGH + stride + liftThigh);
   legThigh(!swingR, WALK_THIGH - stride / 2);
   if (!gaitMove(6 * WALK_PHASE_MS)) return false;
@@ -451,7 +450,7 @@ void handleCommand(char cmd) {
     case 'n': walking = false; standNeutral();       notifyPhone("neutral\n"); break;
     case 't': walking = true;  notifyPhone("ankles\n");      testAnkles(); walking = false; break;
     case 'w': walking = true;  notifyPhone("forward\n");     walk(+1, true); walking = false; break;
-    case 'b': walking = true;  notifyPhone("backward\n");    walk(-1, true); walking = false; break;
+    case 'b': walking = true;  notifyPhone("backward\n");    walk(-1, false); walking = false; break;
     case 'd': walking = true;  notifyPhone("strafe\n");      walk(0, true);  walking = false; break;
     case 'l': walking = true;  notifyPhone("strafe_left\n"); walk(0, false); walking = false; break;
     case 'r': walking = true;  notifyPhone("turn\n");     turnStep(1); walking = false; break;
