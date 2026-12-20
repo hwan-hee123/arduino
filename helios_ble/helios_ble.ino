@@ -17,14 +17,16 @@
  *    3) RX 특성(...0002...)의 화살표(⬆ Write) 누르기
  *    4) 데이터 타입을 "Text"로 바꾸고 아래 글자 입력 → SEND
  *         n = 중립(차렷)
- *         w = 앞으로 걷기 (좌우 한 번씩 시험)
- *         b = 뒤로 걷기 (좌우 한 번씩 시험)
- *         d = 옆으로 걷기(오른쪽)
+ *         t = 양발을 바닥에 두고 발목 확인 (로봇 오른쪽 → 중앙 → 왼쪽 → 중앙)
+ *         w = 전진 (오른발을 내딛고 왼발 모으기)
+ *         b = 후진 (오른발을 뒤로 딛고 왼발 모으기)
+ *         d = 로봇 오른쪽 옆걸음
+ *         l = 로봇 왼쪽 옆걸음 (소문자 L)
  *         r = 제자리 회전
  *         a = 손 흔들기
  *         p = 지르기(펀치)
  *         k = 스쿼트
- *         s = 정지
+ *         s = 보행 정지 (현재 자세 유지, 서보 전원은 켜짐)
  * ==========================================================
  */
 
@@ -104,17 +106,28 @@ const int limitMax[NUM_SERVOS] = {
 };
 
 // 얕은 보행 시험값: 한 발 지지 능력과 관절 방향은 실물 검증 필요
-#define GAIT_STEP_DELAY_MS  40   // 보행 각 단계의 20ms 프레임 배수
 #define GAIT_TRANSITION_MS 400  // 차렷↔얕은 굽힘 전환
+#define WALK_KNEE     12   // 양발 지지 시 홈 기준 굽힘량
+#define WALK_THIGH     6
+#define WALK_LIFT_KNEE 25  // 발을 들 때의 총 굽힘량
+#define WALK_STRIDE    6
+#define WALK_LEAN      6
+#define ANKLE_ROLL     3   // 좌우 기울기 보정량. 0이면 발목은 홈 유지
+// 로봇 오른쪽으로 몸을 기울일 때 각 서보의 증감 방향. t로 확인 후 개별 반전 가능
+#define R_ROLL_DIR   (+1)  // 11번, 홈 100도
+#define L_ROLL_DIR   (+1)  // 15번, 홈 85도
+#define WALK_PHASE_MS  20  // 한 발 5+4+6+5 = 20단위 (400ms)
+
+#define HIP_BIAS       8   // 보행과 회전의 고관절 기본 벌림
+#define LEAN_DIR     (+1)
+
+// 기존 회전 동작 전용
+#define GAIT_STEP_DELAY_MS  40
 #define CROUCH_KNEE   20   // 지지 다리 굽힘
 #define CROUCH_THIGH   9
-#define CROUCH_ANKLE   0   // 발목 회전축 확인 전 추가 pitch 보정 없음
 #define STEP_LIFT     10   // 드는 다리도 최대 30도 굽힘
 #define STEP_STRIDE    6   // 허벅지 기준 9 +/- 6도: 음수 명령 방지
 #define STEP_LEAN      4
-#define HIP_BIAS       8   // 안쪽으로 모을 때도 R=2, L=78로 관절 범위 확보
-#define LEAN_DIR     (+1)
-#define ANKLE_P_DIR  (+1)
 #define TURN_DIR     (+1)
 
 // BLE UUID (Nordic UART Service)
@@ -127,7 +140,7 @@ const int limitMax[NUM_SERVOS] = {
 // ==========================================================
 
 Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(PCA9685_ADDR);
-bool walking = false;
+volatile bool walking = false;
 bool gaitPlanning = false;
 int commanded[NUM_SERVOS];
 int gaitTarget[NUM_SERVOS];
@@ -160,11 +173,23 @@ void beginGait() {
   for (int ch=0; ch<NUM_SERVOS; ++ch) gaitTarget[ch]=commanded[ch];
   gaitPlanning=true;
 }
+// BLE와 시리얼에서 같은 한 글자 명령 사용. 정지/차렷을 후속 보행 명령보다 우선한다.
+void queueCommand(char ch) {
+  if (!ch || !strchr("ntwbdlrapks", ch)) return;
+  if (ch == 's' || ch == 'n') walking = false;
+  else if (pendingCmd == 's' || pendingCmd == 'n') return;
+  pendingCmd = ch;
+}
+void readSerialCommands() {
+  while (Serial.available()) queueCommand(Serial.read());
+}
 bool gaitMove(int ms) {
   int start[NUM_SERVOS];
   for (int ch=0; ch<NUM_SERVOS; ++ch) start[ch]=commanded[ch];
   int frames=max(1, ms/20);
   for (int i=1; i<=frames; ++i) {
+    unsigned long frameStart = millis();
+    readSerialCommands();
     if (!walking || pendingCmd=='s' || pendingCmd=='n') {
       walking=false;
       gaitPlanning=false;
@@ -174,7 +199,9 @@ bool gaitMove(int ms) {
     for (int ch=0; ch<NUM_SERVOS; ++ch)
       writeAngle(ch, start[ch]+(gaitTarget[ch]-start[ch])*i/frames);
     gaitPlanning=true;
-    delay(20);
+    // PWM 전송 시간도 20ms에 포함한다.
+    unsigned long elapsed = millis() - frameStart;
+    if (elapsed < 20) delay(20 - elapsed);
   }
   return true;
 }
@@ -195,15 +222,33 @@ void legThigh(bool R, int fwd) {
   int ch = R ? CH_R_THIGH : CH_L_THIGH;
   writeAngle(ch, neutral[ch] + (R ? +fwd : -fwd));
 }
-// 발목 앞뒤(pitch): 발 평평 유지용. p>0
-void legAnkle(bool R, int p) {
-  int ch = R ? CH_R_ANKLE : CH_L_ANKLE;
-  writeAngle(ch, neutral[ch] + (R ? +p : -p) * ANKLE_P_DIR);
+// 발목 좌우 기울기(roll). 각 발목의 실측 홈 각도를 기준으로 한다.
+void ankleRoll(int amount) {
+  writeAngle(CH_R_ANKLE, neutral[CH_R_ANKLE] + R_ROLL_DIR * amount);
+  writeAngle(CH_L_ANKLE, neutral[CH_L_ANKLE] + L_ROLL_DIR * amount);
 }
-// 무게 좌우 이동(고관절). amt>0 = 오른쪽으로 기울임 (양쪽 같은 방향=몸 기울임)
+
+// 차렷에서 양발을 바닥에 둔 채 발목 방향만 확인한다.
+void testAnkles() {
+  beginGait();
+  standNeutral();
+  if (!gaitMove(GAIT_TRANSITION_MS)) return;
+  for (int side = 1; side >= -1; side -= 2) {
+    ankleRoll(side * ANKLE_ROLL);
+    if (!gaitMove(400)) return;
+    ankleRoll(0);
+    if (!gaitMove(400)) return;
+  }
+  gaitPlanning = false;
+}
+// 좌우 기울기와 다리 벌림을 동시에 적용한다. 양수 기울기는 로봇 오른쪽.
+void setHips(int lean, int spread) {
+  int shift = lean * LEAN_DIR;
+  writeAngle(CH_R_HIP, neutral[CH_R_HIP] + HIP_BIAS + spread + shift);
+  writeAngle(CH_L_HIP, neutral[CH_L_HIP] - HIP_BIAS - spread + shift);
+}
 void legLean(int amt) {
-  writeAngle(CH_R_HIP, neutral[CH_R_HIP] + HIP_BIAS + amt * LEAN_DIR);
-  writeAngle(CH_L_HIP, neutral[CH_L_HIP] - HIP_BIAS + amt * LEAN_DIR);
+  setHips(amt, 0);
 }
 // 한 다리 옆으로 벌리기(고관절). out>0 = 바깥쪽 (옆걸음용)
 void legSplay(bool R, int out) {
@@ -216,50 +261,55 @@ void crouch() {
   legLean(0);
   legKnee(true, CROUCH_KNEE);  legKnee(false, CROUCH_KNEE);
   legThigh(true, CROUCH_THIGH); legThigh(false, CROUCH_THIGH);
-  legAnkle(true, CROUCH_ANKLE); legAnkle(false, CROUCH_ANKLE);
+  ankleRoll(0);
 }
 
-// ---------- 앞/뒤 한 걸음 (dir=+1 앞, -1 뒤 / swingR=오른다리) ----------
-void stepLeg(bool swingR, int dir) {
-  int st = swingR ? -1 : +1;                 // 지지발 쪽으로 기울임
-  bool supportR = !swingR;
-  legLean(st * STEP_LEAN);  if (!gaitMove(GAIT_STEP_DELAY_MS * 6)) return;   // 1) 무게 지지발로
-  legKnee(swingR, CROUCH_KNEE + STEP_LIFT); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return; // 2) 발 들기
-  legThigh(swingR, CROUCH_THIGH + dir * STEP_STRIDE);    // 3) 든 발을 진행 방향으로
-  legThigh(supportR, CROUCH_THIGH - dir * STEP_STRIDE / 2); // 지지 다리로 몸을 조금 밀기
-  if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return;
-  legKnee(swingR, CROUCH_KNEE); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return; // 4) 발 내리기
-  legLean(-st * STEP_LEAN); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return; // 5) 착지한 발 쪽으로 무게 이동
-  // 보폭은 유지한다. 뒤에 남은 발은 다음 stepLeg에서 들고 앞으로 옮긴다.
-}
-void walk(int dir, int steps) {   // dir: +1 앞 / -1 뒤
-  beginGait();
-  crouch(); if (!gaitMove(GAIT_TRANSITION_MS)) return;
-  for (int i = 0; i < steps && walking; i++) {
-    stepLeg(true, dir);  if (!walking) return;
-    stepLeg(false, dir); if (!walking) return;
-  }
-  finishGait();
+// 전후진(dir=+1/-1) 또는 옆걸음(dir=0). 첫발로 벌린 보폭은 두 번째 발로 닫는다.
+bool walkStep(bool swingR, int dir, bool closing) {
+  const int support = swingR ? -1 : 1;
+  const int sideSpread = dir == 0 ? WALK_STRIDE / 2 : 0;
+  const int before = closing ? sideSpread : 0;
+  const int after = closing ? 0 : sideSpread;
+  const int stride = closing ? 0 : dir * WALK_STRIDE;
+  // 무릎만 굽히면 발이 뒤로 빠지므로 드는 동안 허벅지도 함께 굽힌다.
+  const int liftThigh = (WALK_LIFT_KNEE - WALK_KNEE) / 2;
+  const int startThigh = WALK_THIGH - (closing ? dir * WALK_STRIDE / 2 : 0);
+
+  // 100ms: 양발이 닿은 상태에서 지지할 다리 쪽으로 이동
+  setHips(support * WALK_LEAN * 2 / 3, before);
+  ankleRoll(support * ANKLE_ROLL * 2 / 3);
+  if (!gaitMove(5 * WALK_PHASE_MS)) return false;
+
+  // 80ms: 기울기를 마저 늘리며 반대쪽 발을 든다.
+  setHips(support * WALK_LEAN, before);
+  ankleRoll(support * ANKLE_ROLL);
+  legKnee(swingR, WALK_LIFT_KNEE);
+  legThigh(swingR, startThigh + liftThigh);
+  if (!gaitMove(4 * WALK_PHASE_MS)) return false;
+
+  // 120ms: 발을 든 채 두 허벅지를 함께 움직이거나 옆걸음 폭을 바꾼다.
+  setHips(support * WALK_LEAN, after);
+  legThigh(swingR, WALK_THIGH + stride + liftThigh);
+  legThigh(!swingR, WALK_THIGH - stride / 2);
+  if (!gaitMove(6 * WALK_PHASE_MS)) return false;
+
+  // 100ms: 착지하면서 중앙으로 복귀. 다음 발은 여기서 바로 이어진다.
+  legThigh(swingR, WALK_THIGH + stride);
+  legKnee(swingR, WALK_KNEE);
+  setHips(0, after);
+  ankleRoll(0);
+  return gaitMove(5 * WALK_PHASE_MS);
 }
 
-// ---------- 옆으로 걷기 (toRight=true 오른쪽) ----------
-void strafe(bool toRight, int steps) {
+void walk(int dir, bool firstRight) {
   beginGait();
-  crouch(); if (!gaitMove(GAIT_TRANSITION_MS)) return;
-  for (int i = 0; i < steps && walking; i++) {
-    int st = toRight ? -1 : +1;                // 진행 반대쪽(지지발)으로 기울임
-    legLean(st * STEP_LEAN); if (!gaitMove(GAIT_STEP_DELAY_MS * 6)) return;   // 1) 무게 지지발로
-    legKnee(toRight, CROUCH_KNEE + STEP_LIFT); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return; // 2) 진행발 들기
-    legSplay(toRight, STEP_STRIDE); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return;  // 3) 진행발 옆으로
-    legKnee(toRight, CROUCH_KNEE); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return;   // 4) 내리기
-    legLean(-st * STEP_LEAN); legSplay(toRight, STEP_STRIDE); // 벌린 발을 유지하며 무게 이동
-    if (!gaitMove(GAIT_STEP_DELAY_MS * 5)) return;
-    legKnee(!toRight, CROUCH_KNEE + STEP_LIFT); if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return; // 6) 뒤따르는 발 들기
-    legSplay(toRight, 0); legSplay(!toRight, -STEP_STRIDE); // 7) 지지 다리 위로 몸을 옮기며 든 발 모으기
-    if (!gaitMove(GAIT_STEP_DELAY_MS * 4)) return;
-    legKnee(!toRight, CROUCH_KNEE); if (!gaitMove(GAIT_STEP_DELAY_MS * 3)) return; // 8) 착지
-    legLean(0); if (!gaitMove(GAIT_STEP_DELAY_MS * 3)) return;
-  }
+  setHips(0, 0);
+  legKnee(true, WALK_KNEE);   legKnee(false, WALK_KNEE);
+  legThigh(true, WALK_THIGH); legThigh(false, WALK_THIGH);
+  ankleRoll(0);
+  if (!gaitMove(GAIT_TRANSITION_MS)) return;
+  if (!walkStep(firstRight, dir, false)) return;
+  if (!walkStep(!firstRight, dir, true)) return;
   finishGait();
 }
 
@@ -390,8 +440,7 @@ class RxCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *c) {
     String v = c->getValue().c_str();
     for (unsigned int i = 0; i < v.length(); i++) {
-      char ch = v[i];
-      if (ch=='n'||ch=='w'||ch=='b'||ch=='d'||ch=='r'||ch=='a'||ch=='s'||ch=='p'||ch=='k') pendingCmd = ch;
+      queueCommand(v[i]);
     }
   }
 };
@@ -400,9 +449,11 @@ class RxCallbacks : public BLECharacteristicCallbacks {
 void handleCommand(char cmd) {
   switch (cmd) {
     case 'n': walking = false; standNeutral();       notifyPhone("neutral\n"); break;
-    case 'w': walking = true;  notifyPhone("forward\n");  walk(+1, 1); walking = false; break;
-    case 'b': walking = true;  notifyPhone("backward\n"); walk(-1, 1); walking = false; break;
-    case 'd': walking = true;  notifyPhone("strafe\n");   strafe(true, 1); walking = false; break;
+    case 't': walking = true;  notifyPhone("ankles\n");      testAnkles(); walking = false; break;
+    case 'w': walking = true;  notifyPhone("forward\n");     walk(+1, true); walking = false; break;
+    case 'b': walking = true;  notifyPhone("backward\n");    walk(-1, true); walking = false; break;
+    case 'd': walking = true;  notifyPhone("strafe\n");      walk(0, true);  walking = false; break;
+    case 'l': walking = true;  notifyPhone("strafe_left\n"); walk(0, false); walking = false; break;
     case 'r': walking = true;  notifyPhone("turn\n");     turnStep(1); walking = false; break;
     case 'a': notifyPhone("wave\n"); waveHand();      break;
     case 'p': notifyPhone("punch\n"); punchCombo();   break;
@@ -449,10 +500,7 @@ void setup() {
 
 void loop() {
   // 유선 시리얼로도 명령 가능
-  if (Serial.available()) {
-    char c = Serial.read();
-    if (c=='n'||c=='w'||c=='a'||c=='s') pendingCmd = c;
-  }
+  readSerialCommands();
   // BLE로 받은 명령 처리
   if (pendingCmd) {
     char c = pendingCmd;
