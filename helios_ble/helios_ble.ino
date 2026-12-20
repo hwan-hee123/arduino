@@ -18,6 +18,7 @@
  *    4) 데이터 타입을 "Text"로 바꾸고 아래 글자 입력 → SEND
  *         n = 중립(차렷)
  *         t = 양발을 바닥에 두고 발목 확인 (로봇 오른쪽 → 중앙 → 왼쪽 → 중앙)
+ *         m = 제자리 발 들기 (오른발 → 왼발, 각각 0.3초 유지 후 차렷)
  *         w = 전진 (오른발을 내딛고 왼발 모으기)
  *         b = 후진 (왼발을 뒤로 딛고 오른발 모으기)
  *         d = 로봇 오른쪽 옆걸음
@@ -107,12 +108,13 @@ const int limitMax[NUM_SERVOS] = {
 
 // 얕은 보행 시험값: 한 발 지지 능력과 관절 방향은 실물 검증 필요
 #define GAIT_TRANSITION_MS 400  // 차렷↔얕은 굽힘 전환
-#define WALK_KNEE     12   // 양발 지지 시 홈 기준 굽힘량
+#define WALK_KNEE      8   // 지지 다리의 홈 기준 굽힘량
 #define WALK_THIGH     6
-#define WALK_LIFT_KNEE 30  // 발을 들 때의 총 굽힘량
+#define WALK_LIFT_KNEE 40  // 발을 들 때의 총 굽힘량
+#define MARCH_HOLD_MS 300  // 제자리에서 한 발을 든 자세 유지
 #define WALK_STRIDE   11   // 전후진 허벅지 이동량
 #define SIDE_SPREAD    3   // 옆걸음 중에만 한쪽당 3도 벌림
-#define ANKLE_ROLL     8   // 좌우 기울기 보정량. 0이면 발목은 홈 유지
+#define ANKLE_ROLL    12   // t, m, 보행에서 홈 기준 좌우 기울기
 // 로봇 오른쪽으로 몸을 기울일 때 각 서보의 증감 방향. t로 확인 후 개별 반전 가능
 #define R_ROLL_DIR   (+1)  // 11번, 홈 100도
 #define L_ROLL_DIR   (+1)  // 15번, 홈 85도
@@ -175,7 +177,7 @@ void beginGait() {
 }
 // BLE와 시리얼에서 같은 한 글자 명령 사용. 정지/차렷을 후속 보행 명령보다 우선한다.
 void queueCommand(char ch) {
-  if (!ch || !strchr("ntwbdlrapks", ch)) return;
+  if (!ch || !strchr("ntmwbdlrapks", ch)) return;
   if (ch == 's' || ch == 'n') walking = false;
   else if (pendingCmd == 's' || pendingCmd == 'n') return;
   pendingCmd = ch;
@@ -300,13 +302,40 @@ bool walkStep(bool swingR, int dir, bool closing) {
   return gaitMove(5 * WALK_PHASE_MS);
 }
 
-void walk(int dir, bool firstRight) {
+bool prepareWalk() {
   beginGait();
   setHips(0, 0);
   legKnee(true, WALK_KNEE);   legKnee(false, WALK_KNEE);
   legThigh(true, WALK_THIGH); legThigh(false, WALK_THIGH);
   ankleRoll(0);
-  if (!gaitMove(GAIT_TRANSITION_MS)) return;
+  return gaitMove(GAIT_TRANSITION_MS);
+}
+
+// 양발을 벌리지 않고 지지발 쪽으로 먼저 기울인 뒤 반대쪽 다리만 접는다.
+bool liftInPlace(bool swingR) {
+  ankleRoll(swingR ? -ANKLE_ROLL : ANKLE_ROLL);
+  if (!gaitMove(300)) return false;
+  legKnee(swingR, WALK_LIFT_KNEE);
+  legThigh(swingR, WALK_THIGH + (WALK_LIFT_KNEE - WALK_KNEE) / 2);
+  if (!gaitMove(240)) return false;
+  // 같은 목표를 유지하면서도 s, n과 연결 해제를 계속 확인한다.
+  if (!gaitMove(MARCH_HOLD_MS)) return false;
+  legKnee(swingR, WALK_KNEE);
+  legThigh(swingR, WALK_THIGH);
+  if (!gaitMove(240)) return false;
+  ankleRoll(0);
+  return gaitMove(300);
+}
+
+void marchInPlace() {
+  if (!prepareWalk()) return;
+  if (!liftInPlace(true)) return;
+  if (!liftInPlace(false)) return;
+  finishGait();
+}
+
+void walk(int dir, bool firstRight) {
+  if (!prepareWalk()) return;
   if (!walkStep(firstRight, dir, false)) return;
   if (!walkStep(!firstRight, dir, true)) return;
   finishGait();
@@ -449,6 +478,7 @@ void handleCommand(char cmd) {
   switch (cmd) {
     case 'n': walking = false; standNeutral();       notifyPhone("neutral\n"); break;
     case 't': walking = true;  notifyPhone("ankles\n");      testAnkles(); walking = false; break;
+    case 'm': walking = true;  notifyPhone("march\n");       marchInPlace(); walking = false; break;
     case 'w': walking = true;  notifyPhone("forward\n");     walk(+1, true); walking = false; break;
     case 'b': walking = true;  notifyPhone("backward\n");    walk(-1, false); walking = false; break;
     case 'd': walking = true;  notifyPhone("strafe\n");      walk(0, true);  walking = false; break;
