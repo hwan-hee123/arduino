@@ -17,6 +17,7 @@
  *    3) RX 특성(...0002...)의 화살표(⬆ Write) 누르기
  *    4) 데이터 타입을 "Text"로 바꾸고 아래 글자 입력 → SEND
  *         n = 중립(차렷)
+ *         h = Hip alignment test (support torso, send n first). 4 deg inward, then auto-return.
  *         t = 양발을 바닥에 두고 발목 확인 (로봇 오른쪽 → 중앙 → 왼쪽 → 중앙)
  *         m = 제자리 발 들기 (오른발 → 왼발, 각각 0.3초 유지 후 차렷)
  *         w = 전진 (오른발을 내딛고 왼발 모으기)
@@ -178,7 +179,7 @@ void beginGait() {
 }
 // BLE와 시리얼에서 같은 한 글자 명령 사용. 정지/차렷을 후속 보행 명령보다 우선한다.
 void queueCommand(char ch) {
-  if (!ch || !strchr("ntmwbdlrapks", ch)) return;
+  if (!ch || !strchr("nhtmwbdlrapks", ch)) return;
   if (ch == 's' || ch == 'n') walking = false;
   else if (pendingCmd == 's' || pendingCmd == 'n') return;
   pendingCmd = ch;
@@ -476,9 +477,39 @@ class RxCallbacks : public BLECharacteristicCallbacks {
 };
 
 // ---------- 명령 처리 ----------
+// h only: test the uncalibrated range below the right hip's nominal zero.
+// Keep normal limits intact. Always unload the test offset, even on stop/disconnect.
+void testHipAlignment() {
+  for (int ch = 0; ch < NUM_SERVOS; ++ch) {
+    if (commanded[ch] != neutral[ch]) {
+      notifyPhone("send n first\n");
+      return;
+    }
+  }
+  for (int step = 1; step <= 7 && walking; ++step) {
+    const int inward = min(step, 8 - step);
+    const int pulse = map(-inward, 0, 180, SERVO_PULSE_MIN, SERVO_PULSE_MAX);
+    pwm.setPWM(CH_R_HIP, 0, max(141, pulse));
+    commanded[CH_R_HIP] = -inward;
+    writeAngle(CH_L_HIP, neutral[CH_L_HIP] + inward);
+    writeAngle(CH_R_ANKLE, neutral[CH_R_ANKLE] + R_ROLL_DIR * inward);
+    writeAngle(CH_L_ANKLE, neutral[CH_L_ANKLE] - L_ROLL_DIR * inward);
+    for (int tick = 0; tick < (inward == 4 ? 15 : 7); ++tick) {
+      readSerialCommands();
+      if (!walking || pendingCmd == 's' || pendingCmd == 'n') {
+        walking = false;
+        break;
+      }
+      delay(20);
+    }
+  }
+  standNeutral();
+}
+
 void handleCommand(char cmd) {
   switch (cmd) {
     case 'n': walking = false; standNeutral();       notifyPhone("neutral\n"); break;
+    case 'h': walking = true; notifyPhone("hip test\n"); testHipAlignment(); walking = false; break;
     case 't': walking = true;  notifyPhone("ankles\n");      testAnkles(); walking = false; break;
     case 'm': walking = true;  notifyPhone("march\n");       marchInPlace(); walking = false; break;
     case 'w': walking = true;  notifyPhone("forward\n");     walk(+1, true); walking = false; break;
