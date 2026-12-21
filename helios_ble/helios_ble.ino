@@ -111,7 +111,8 @@ const int limitMax[NUM_SERVOS] = {
 #define WALK_KNEE      8   // 지지 다리의 홈 기준 굽힘량
 #define WALK_THIGH     6
 #define WALK_LIFT_KNEE 40  // 발을 들 때의 총 굽힘량
-#define MARCH_HOLD_MS 300  // 제자리에서 한 발을 든 자세 유지
+#define MARCH_SETTLE_MS 200
+#define MARCH_HOLD_MS 500  // 제자리에서 한 발을 든 자세 유지
 #define WALK_STRIDE   11   // 전후진 허벅지 이동량
 #define SIDE_SPREAD    3   // 옆걸음 중에만 한쪽당 3도 벌림
 #define ANKLE_ROLL    12   // t, m, 보행에서 홈 기준 좌우 기울기
@@ -313,8 +314,9 @@ bool prepareWalk() {
 
 // 양발을 벌리지 않고 지지발 쪽으로 먼저 기울인 뒤 반대쪽 다리만 접는다.
 bool liftInPlace(bool swingR) {
-  ankleRoll(swingR ? -ANKLE_ROLL : ANKLE_ROLL);
+  ankleRoll(swingR ? ANKLE_ROLL : -ANKLE_ROLL);
   if (!gaitMove(300)) return false;
+  if (!gaitMove(MARCH_SETTLE_MS)) return false;
   legKnee(swingR, WALK_LIFT_KNEE);
   legThigh(swingR, WALK_THIGH + (WALK_LIFT_KNEE - WALK_KNEE) / 2);
   if (!gaitMove(240)) return false;
