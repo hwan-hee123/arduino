@@ -4,8 +4,9 @@ HELIOS ☀ — 카메라 미러링 (상체 팔 따라하기) — USB 버전
 웹캠으로 사람 팔 각도를 계산해서, USB 시리얼로 로봇에 보냄.
 로봇에는 helios_mirror.ino (USB 버전) 를 올려둬야 함.
 
-상체 8채널: 머리와 허리는 화면 좌표, 양쪽 어깨와 팔꿈치는 3D 추정 좌표 사용.
-카메라를 정면에 놓고 양쪽 어깨, 팔꿈치, 손목이 보이게 서세요.
+상체 8채널: MediaPipe 3D 좌표로 목, 허리, 양쪽 어깨와 팔꿈치를 계산합니다.
+양쪽 귀, 어깨, 손목, 골반이 보이도록 정면에 서세요.
+Neck/Waist는 홈 대비 회전 명령(도)이며 --는 추적이 불확실한 상태입니다.
 
 필요 설치 (터미널에서 한 번):
   py -3.12 -m pip install opencv-python "mediapipe==0.10.14" pyserial numpy
@@ -39,8 +40,9 @@ SMOOTH = 0.5                 # 각도 부드럽게 (0=즉시, 1=아주 느림)
 FLIP_LEFT_RIGHT = True       # 좌우가 반대로 움직이면 True 로
 
 # 각 동작의 민감도 (움직임이 부족/과하면 숫자 조정)
-HEAD_SCALE = 160             # 머리 좌우 회전
-WAIST_SCALE = 120            # 허리 좌우 기울기
+HEAD_SCALE = 1.0             # 어깨에 대한 머리 회전 배율
+WAIST_SCALE = 1.0            # 골반에 대한 몸통 회전 배율
+YAW_DEADBAND = 3.0           # 정면에서 작은 추정 오차 무시 (도)
 HOME = {0: 98, 1: 94, 2: 94, 3: 5, 4: 0, 5: 90, 6: 178, 7: 180}
 MIN_VISIBILITY = 0.5
 
@@ -80,37 +82,23 @@ def _arm(world, shoulder, elbow, wrist, outward, forward):
     return pitch, roll, bend
 
 
-def compute_servo_angles(lm, world_lm, w, h):
-    def pt(i):
-        return (lm[i].x * w, lm[i].y * h)
+def _relative_yaw(base, axis):
+    """동일한 방향으로 정의한 두 좌우 축 사이의 부호 있는 수평 회전각."""
+    bx, bz = base[0], base[2]
+    ax, az = axis[0], axis[2]
+    dot = bx * ax + bz * az
+    if not math.isfinite(dot) or dot <= 0:
+        return None  # 축이 뒤집히거나 90도 이상이면 잘못된 추정으로 처리
+    angle = math.degrees(math.atan2(bx * az - bz * ax, dot))
+    return 0.0 if abs(angle) < YAW_DEADBAND else angle
 
+
+def compute_servo_angles(lm, world_lm):
     def visible(i):
         return lm[i].visibility >= MIN_VISIBILITY
 
-    if not (visible(11) and visible(12)):
-        return {}
-    eps = 1e-6
-    Ls, Rs = pt(11), pt(12)              # 어깨 L/R
-    Lh, Rh = pt(23), pt(24)             # 엉덩이
-    nose = pt(0)
-    sho_w = math.hypot(Ls[0] - Rs[0], Ls[1] - Rs[1]) + eps
-    midS = ((Ls[0] + Rs[0]) / 2, (Ls[1] + Rs[1]) / 2)
-    midH = ((Lh[0] + Rh[0]) / 2, (Lh[1] + Rh[1]) / 2)
-
-    # 머리 좌우 회전 (정면=98 기준, 좌우 대칭 17~179)
-    head = clamp(98 + (nose[0] - midS[0]) / sho_w * HEAD_SCALE, 17, 179)
-    # 허리 좌우 기울기 (정면=94 기준, 좌우 대칭 8~180)
-    waist = clamp(94 + (midS[0] - midH[0]) / sho_w * WAIST_SCALE, 8, 180)
-
-    if FLIP_LEFT_RIGHT:
-        head = clamp(2 * 98 - head, 17, 179)
-        waist = clamp(2 * 94 - waist, 8, 180)
     targets = {}
-    if visible(0):
-        targets[0] = int(head)
-    if visible(23) and visible(24):
-        targets[1] = int(waist)
-    if world_lm is None:
+    if world_lm is None or not (visible(11) and visible(12)):
         return targets
 
     # 미터 단위의 xyz를 사용한다. 정면에서 카메라 쪽이 -Z.
@@ -120,6 +108,22 @@ def compute_servo_angles(lm, world_lm, w, h):
     width = np.linalg.norm(right)
     if not np.isfinite(width) or width < 0.08:
         return targets
+    # XZ 평면에서 귀-어깨, 어깨-골반의 상대 회전만 추적한다.
+    # 몸을 통째로 돌리거나 좌우로 이동해도 관절 각도는 변하지 않는다.
+    sign = -1 if FLIP_LEFT_RIGHT else 1
+    if visible(7) and visible(8):
+        ears = world[8] - world[7]
+        if math.hypot(ears[0], ears[2]) >= 0.05:
+            neck = _relative_yaw(right, ears)
+            if neck is not None:
+                targets[0] = round(clamp(HOME[0] + sign * neck * HEAD_SCALE, 17, 179))
+    if visible(23) and visible(24):
+        hips = world[24] - world[23]
+        if math.hypot(hips[0], hips[2]) >= 0.08:
+            waist = _relative_yaw(hips, right)
+            if waist is not None:
+                targets[1] = round(clamp(HOME[1] + sign * waist * WAIST_SCALE, 8, 180))
+
     right /= width
     forward = np.array([right[2], 0.0, -right[0]])
     if forward[2] > 0:
@@ -223,7 +227,6 @@ def main():
         if not ok:
             break
         frame = cv2.flip(frame, 1)
-        h, w = frame.shape[:2]
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         res = pose.process(rgb)
 
@@ -238,7 +241,7 @@ def main():
         if mirroring and res.pose_landmarks:
             world = res.pose_world_landmarks
             targets = compute_servo_angles(res.pose_landmarks.landmark,
-                                           world.landmark if world else None, w, h)
+                                           world.landmark if world else None)
         # 잠깐 가려진 관절은 유지하고, 0.3초 이상 놓치면 그 관절만 홈으로 복귀.
         for ch, home in HOME.items():
             if ch in targets:
@@ -267,6 +270,10 @@ def main():
         left = str(180 - targets[7]) if 7 in targets else "--"
         info = f"{mode} {args.model} {fps:.1f} FPS | Elbow R {right} L {left}"
         cv2.putText(frame, info, (10, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 255), 2)
+        neck = f"{targets[0] - HOME[0]:+d}" if 0 in targets else "--"
+        waist = f"{targets[1] - HOME[1]:+d}" if 1 in targets else "--"
+        cv2.putText(frame, f"Neck {neck}  Waist {waist} deg", (10, 84),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 255), 2)
         cv2.imshow("HELIOS mirror (w=toggle, q=quit)", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
