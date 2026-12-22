@@ -14,7 +14,6 @@ Neck/Waist는 홈 대비 회전 명령(도)이며 --는 추적이 불확실한 �
 
 실행:
   python mirror.py                         # Full, USB 미러링
-  python mirror.py --camera 1 --preview     # DroidCam
   python mirror.py --preview               # 로봇 없이 확인
   python mirror.py --model lite --preview  # 저사양 모델 비교
   w 키로 미러링과 차렷 전환
@@ -194,19 +193,15 @@ def main():
     parser = argparse.ArgumentParser(description="HELIOS USB mirror")
     parser.add_argument("--model", choices=("lite", "full"), default="full")
     parser.add_argument("--preview", action="store_true", help="Camera only, no serial output")
-    parser.add_argument("--camera", type=int, default=0, help="Camera index (default: 0, DroidCam: 1 if listed second)")
     args = parser.parse_args()
-    if args.camera < 0:
-        parser.error("--camera must be 0 or higher")
     ser = None if args.preview else open_serial()
     if not args.preview and ser is None:
         return
-    cap = cv2.VideoCapture(args.camera, cv2.CAP_DSHOW)
+    cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
     if not cap.isOpened():
-        cap.release()
-        cap = cv2.VideoCapture(args.camera)
+        cap = cv2.VideoCapture(0)
     if not cap.isOpened():
-        print(f"!! {args.camera}번 카메라를 열 수 없습니다. 다른 프로그램(줌 등)이 쓰는지 확인.")
+        print("!! 웹캠을 못 엶. 다른 프로그램(줌 등)이 쓰는지 확인.")
         if ser is not None:
             ser.close()
         return
@@ -214,7 +209,7 @@ def main():
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-    print(f"{args.camera}번 카메라 시작! (창에서 q 로 종료)")
+    print("웹캠 시작! (창에서 q 로 종료)")
 
     pose = mp_pose.Pose(model_complexity=int(args.model == "full"),
                         min_detection_confidence=0.5,
@@ -273,7 +268,7 @@ def main():
         mode = "PREVIEW" if args.preview else "USB"
         right = str(targets[4]) if 4 in targets else "--"
         left = str(180 - targets[7]) if 7 in targets else "--"
-        info = f"{mode} Cam {args.camera} {args.model} {fps:.1f} FPS | Elbow R {right} L {left}"
+        info = f"{mode} {args.model} {fps:.1f} FPS | Elbow R {right} L {left}"
         cv2.putText(frame, info, (10, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 255), 2)
         neck = f"{targets[0] - HOME[0]:+d}" if 0 in targets else "--"
         waist = f"{targets[1] - HOME[1]:+d}" if 1 in targets else "--"
