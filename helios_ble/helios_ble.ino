@@ -20,6 +20,7 @@
  *         t = 양발을 바닥에 두고 발목 확인 (로봇 오른쪽 → 중앙 → 왼쪽 → 중앙)
  *         m/w/b/d/l/r 시작 시 11자 정렬, 정상 종료 시 기존 차렷 복귀
  *         m = 제자리 발 들기 (오른발 → 왼발, 각각 0.5초 유지 후 차렷)
+ *         w/b/d/l은 내딛기와 반대 발 모으기를 2회 연속 실행
  *         w = 전진 (오른발을 내딛고 왼발 모으기)
  *         b = 후진 (왼발을 뒤로 딛고 오른발 모으기)
  *         d = 로봇 오른쪽 옆걸음
@@ -114,17 +115,17 @@ const int limitMax[NUM_SERVOS] = {
 #define WALK_KNEE      8   // 지지 다리의 홈 기준 굽힘량
 #define WALK_THIGH     6
 #define WALK_LIFT_KNEE 40  // 발을 들 때의 총 굽힘량
-#define MARCH_ANKLE_ROLL 16
-#define MARCH_SHIFT_MS 400
-#define MARCH_SETTLE_MS 300
+#define GAIT_ANKLE_ROLL 16
+#define GAIT_SHIFT_MS 400
+#define GAIT_SETTLE_MS 300
 #define MARCH_HOLD_MS 500  // 제자리에서 한 발을 든 자세 유지
 #define WALK_STRIDE   11   // 전후진 허벅지 이동량
 #define SIDE_SPREAD    3   // 옆걸음 중에만 한쪽당 3도 벌림
-#define ANKLE_ROLL    12   // t, 보행에서 홈 기준 좌우 기울기
+#define ANKLE_ROLL    12   // t 발목 확인용
 // 로봇 오른쪽으로 몸을 기울일 때 각 서보의 증감 방향. t로 확인 후 개별 반전 가능
 #define R_ROLL_DIR   (+1)  // 11번, 홈 100도
 #define L_ROLL_DIR   (+1)  // 15번, 홈 85도
-#define WALK_PHASE_MS  20  // 한 발 5+4+6+5 = 20단위 (400ms)
+constexpr int WALK_CYCLES = 2;
 
 #define TURN_HIP_BIAS       8   // 회전 동작 전용
 #define LEAN_DIR     (+1)
@@ -272,9 +273,18 @@ void crouch() {
   ankleRoll(0, 0);
 }
 
+// m에서 확인한 방향으로 체중을 옮긴 뒤 발을 든다.
+int supportRoll(bool swingR) {
+  return swingR ? GAIT_ANKLE_ROLL : -GAIT_ANKLE_ROLL;
+}
+
+bool shiftWeight(bool swingR, int inward) {
+  ankleRoll(supportRoll(swingR), inward);
+  return gaitMove(GAIT_SHIFT_MS) && gaitMove(GAIT_SETTLE_MS);
+}
+
 // 전후진(dir=+1/-1) 또는 옆걸음(dir=0). 첫발로 벌린 보폭은 두 번째 발로 닫는다.
 bool walkStep(bool swingR, int dir, bool closing) {
-  const int support = swingR ? -1 : 1;
   const int sideSpread = dir == 0 ? SIDE_SPREAD : 0;
   const int before = closing ? sideSpread : 0;
   const int after = closing ? 0 : sideSpread;
@@ -283,30 +293,27 @@ bool walkStep(bool swingR, int dir, bool closing) {
   const int liftThigh = (WALK_LIFT_KNEE - WALK_KNEE) / 2;
   const int startThigh = WALK_THIGH - (closing ? dir * WALK_STRIDE / 2 : 0);
 
-  // 100ms: 양발이 닿은 상태에서 지지할 다리 쪽으로 이동
-  setHips(0, before - GAIT_INWARD);  // 좌우 체중 이동은 발목으로만 수행
-  ankleRoll(support * ANKLE_ROLL * 2 / 3, GAIT_INWARD - before);
-  if (!gaitMove(5 * WALK_PHASE_MS)) return false;
+  setHips(0, before - GAIT_INWARD);
+  if (!shiftWeight(swingR, GAIT_INWARD - before)) return false;
 
-  // 80ms: 기울기를 마저 늘리며 반대쪽 발을 든다.
-  ankleRoll(support * ANKLE_ROLL, GAIT_INWARD - before);
   legKnee(swingR, WALK_LIFT_KNEE);
   legThigh(swingR, startThigh + liftThigh);
-  if (!gaitMove(4 * WALK_PHASE_MS)) return false;
+  if (!gaitMove(240)) return false;
 
   // 120ms: 발을 든 채 두 허벅지를 함께 움직이거나 옆걸음 폭을 바꾼다.
   setHips(0, after - GAIT_INWARD);
-  ankleRoll(support * ANKLE_ROLL, GAIT_INWARD - after);
+  ankleRoll(supportRoll(swingR), GAIT_INWARD - after);
   legThigh(swingR, WALK_THIGH + stride + liftThigh);
   legThigh(!swingR, WALK_THIGH - stride / 2);
-  if (!gaitMove(6 * WALK_PHASE_MS)) return false;
+  if (!gaitMove(120)) return false;
 
-  // 100ms: 착지하면서 중앙으로 복귀. 다음 발은 여기서 바로 이어진다.
+  // m과 같이 착지한 뒤에만 체중을 중앙으로 돌린다.
   legThigh(swingR, WALK_THIGH + stride);
   legKnee(swingR, WALK_KNEE);
   setHips(0, after - GAIT_INWARD);
+  if (!gaitMove(240)) return false;
   ankleRoll(0, GAIT_INWARD - after);
-  return gaitMove(5 * WALK_PHASE_MS);
+  return gaitMove(300);
 }
 
 // 정렬은 이동 중에만 사용한다. 회전은 정렬 후 기존 전용 벌림 자세로 전환한다.
@@ -326,9 +333,7 @@ bool prepareWalk() {
 
 // 양발을 벌리지 않고 지지발 쪽으로 먼저 기울인 뒤 반대쪽 다리만 접는다.
 bool liftInPlace(bool swingR) {
-  ankleRoll(swingR ? MARCH_ANKLE_ROLL : -MARCH_ANKLE_ROLL, GAIT_INWARD);
-  if (!gaitMove(MARCH_SHIFT_MS)) return false;
-  if (!gaitMove(MARCH_SETTLE_MS)) return false;
+  if (!shiftWeight(swingR, GAIT_INWARD)) return false;
   legKnee(swingR, WALK_LIFT_KNEE);
   legThigh(swingR, WALK_THIGH + (WALK_LIFT_KNEE - WALK_KNEE) / 2);
   if (!gaitMove(240)) return false;
@@ -350,8 +355,10 @@ void marchInPlace() {
 
 void walk(int dir, bool firstRight) {
   if (!prepareWalk()) return;
-  if (!walkStep(firstRight, dir, false)) return;
-  if (!walkStep(!firstRight, dir, true)) return;
+  for (int cycle = 0; cycle < WALK_CYCLES; ++cycle) {
+    if (!walkStep(firstRight, dir, false)) return;
+    if (!walkStep(!firstRight, dir, true)) return;
+  }
   finishGait();
 }
 
