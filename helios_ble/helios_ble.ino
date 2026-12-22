@@ -114,11 +114,13 @@ const int limitMax[NUM_SERVOS] = {
 #define WALK_KNEE      8   // 지지 다리의 홈 기준 굽힘량
 #define WALK_THIGH     6
 #define WALK_LIFT_KNEE 40  // 발을 들 때의 총 굽힘량
-#define MARCH_SETTLE_MS 200
+#define MARCH_ANKLE_ROLL 16
+#define MARCH_SHIFT_MS 400
+#define MARCH_SETTLE_MS 300
 #define MARCH_HOLD_MS 500  // 제자리에서 한 발을 든 자세 유지
 #define WALK_STRIDE   11   // 전후진 허벅지 이동량
 #define SIDE_SPREAD    3   // 옆걸음 중에만 한쪽당 3도 벌림
-#define ANKLE_ROLL    12   // t, m, 보행에서 홈 기준 좌우 기울기
+#define ANKLE_ROLL    12   // t, 보행에서 홈 기준 좌우 기울기
 // 로봇 오른쪽으로 몸을 기울일 때 각 서보의 증감 방향. t로 확인 후 개별 반전 가능
 #define R_ROLL_DIR   (+1)  // 11번, 홈 100도
 #define L_ROLL_DIR   (+1)  // 15번, 홈 85도
@@ -324,8 +326,8 @@ bool prepareWalk() {
 
 // 양발을 벌리지 않고 지지발 쪽으로 먼저 기울인 뒤 반대쪽 다리만 접는다.
 bool liftInPlace(bool swingR) {
-  ankleRoll(swingR ? ANKLE_ROLL : -ANKLE_ROLL, GAIT_INWARD);
-  if (!gaitMove(300)) return false;
+  ankleRoll(swingR ? MARCH_ANKLE_ROLL : -MARCH_ANKLE_ROLL, GAIT_INWARD);
+  if (!gaitMove(MARCH_SHIFT_MS)) return false;
   if (!gaitMove(MARCH_SETTLE_MS)) return false;
   legKnee(swingR, WALK_LIFT_KNEE);
   legThigh(swingR, WALK_THIGH + (WALK_LIFT_KNEE - WALK_KNEE) / 2);
