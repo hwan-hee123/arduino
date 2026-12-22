@@ -206,8 +206,8 @@ def main():
             ser.close()
         return
     # 성능: 해상도 낮추고 버퍼 최소화 (끊김 방지)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 1280)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     print("웹캠 시작! (창에서 q 로 종료)")
 
