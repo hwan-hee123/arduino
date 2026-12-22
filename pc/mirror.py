@@ -4,20 +4,24 @@ HELIOS ☀ — 카메라 미러링 (상체 팔 따라하기) — USB 버전
 웹캠으로 사람 팔 각도를 계산해서, USB 시리얼로 로봇에 보냄.
 로봇에는 helios_mirror.ino (USB 버전) 를 올려둬야 함.
 
-미러링하는 관절 (4개):
-  2번 오른어깨 상하, 4번 오른팔꿈치, 5번 왼어깨 상하, 7번 왼팔꿈치
+상체 8채널: 머리와 허리는 화면 좌표, 양쪽 어깨와 팔꿈치는 3D 추정 좌표 사용.
+카메라를 정면에 놓고 양쪽 어깨, 팔꿈치, 손목이 보이게 서세요.
 
 필요 설치 (터미널에서 한 번):
   py -3.12 -m pip install opencv-python "mediapipe==0.10.14" pyserial numpy
   (이미 mediapipe 등 깔았으면 pyserial 만 추가로: py -3.12 -m pip install pyserial)
 
 실행:
-  python mirror.py
+  python mirror.py                         # Full, USB 미러링
+  python mirror.py --preview               # 로봇 없이 확인
+  python mirror.py --model lite --preview  # 저사양 모델 비교
+  w 키로 미러링과 차렷 전환
 종료: 영상 창에서 q 키
 
 ⚠ 실행 전 아두이노 IDE의 시리얼 모니터는 닫아두세요 (포트 충돌).
 """
 
+import argparse
 import math
 import time
 import sys
@@ -37,56 +41,56 @@ FLIP_LEFT_RIGHT = True       # 좌우가 반대로 움직이면 True 로
 # 각 동작의 민감도 (움직임이 부족/과하면 숫자 조정)
 HEAD_SCALE = 160             # 머리 좌우 회전
 WAIST_SCALE = 120            # 허리 좌우 기울기
-SHO_PITCH_SCALE = 110        # 어깨 상하(팔 들기)
-SHO_ROLL_SCALE = 150         # 어깨 옆으로 벌림
+HOME = {0: 98, 1: 94, 2: 94, 3: 5, 4: 0, 5: 90, 6: 178, 7: 180}
+MIN_VISIBILITY = 0.5
 
 mp_pose = mp.solutions.pose
 mp_draw = mp.solutions.drawing_utils
-
-
-def angle_at(a, b, c):
-    """점 b에서 a-b, c-b 사이 각도(도)."""
-    a, b, c = np.array(a), np.array(b), np.array(c)
-    ba, bc = a - b, c - b
-    cosang = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc) + 1e-6)
-    return math.degrees(math.acos(np.clip(cosang, -1.0, 1.0)))
 
 
 def clamp(v, lo, hi):
     return max(lo, min(hi, v))
 
 
-# 상완 2D 투영 길이의 자동보정 최대값 (팔을 옆/아래로 폈을 때가 최대)
-_max_ua = {"r": 1.0, "l": 1.0}
+def _arm(world, shoulder, elbow, wrist, outward, forward):
+    """몸통 기준으로 옆 벌림과 앞으로 들기를 분리하고 팔꿈치 굽힘을 구한다."""
+    upper = world[elbow] - world[shoulder]
+    forearm = world[wrist] - world[elbow]
+    length = np.linalg.norm(upper)
+    if length < 0.03:
+        return None, None, None
+    upper /= length
+    lateral = float(upper @ outward)
+    front = float(upper @ forward)
+    down = float(upper[1])
+    # 완전히 옆으로 벌리면 앞뒤 투영이 작아서 각도 잡음이 커진다.
+    pitch = math.degrees(math.atan2(max(0.0, front), max(0.0, down)))
+    pitch *= min(1.0, math.hypot(front, down) / 0.25)
+    roll = math.degrees(math.atan2(max(0.0, lateral), math.hypot(front, down)))
+    if down < 0:
+        # Blend above shoulder height so depth noise cannot flip the roll angle.
+        side_weight = clamp((lateral - abs(front)) / 0.35, 0.0, 1.0)
+        roll += (180 - 2 * roll) * side_weight
+        pitch = max(pitch, 90 * (1 - side_weight) * min(1.0, -down / 0.25))
+    fore_length = np.linalg.norm(forearm)
+    bend = None
+    if np.isfinite(fore_length) and fore_length >= 0.03:
+        cosine = float(upper @ forearm) / fore_length
+        bend = math.degrees(math.acos(clamp(cosine, -1, 1)))
+    return pitch, roll, bend
 
 
-def _arm(S, E, Wr, side):
-    """한 팔의 (들기, 벌림, 팔꿈치굽힘) 계산. side='r' 또는 'l'."""
-    eps = 1e-6
-    vx, vy = E[0] - S[0], E[1] - S[1]
-    armlen = math.hypot(vx, vy) + eps
-    horiz = abs(vx) / armlen             # 옆으로 벌린 정도 0..1
-    vert_up = (S[1] - E[1]) / armlen     # 위로 든 정도 -1..1 (y는 아래가 +)
-
-    # 앞으로 뻗으면 상완이 화면에서 짧아 보임(단축) → 그걸로 "앞으로" 감지
-    _max_ua[side] = max(_max_ua[side] * 0.995, armlen)
-    foreshort = clamp(1 - armlen / (_max_ua[side] + eps), 0, 1)  # 앞으로 뻗을수록 1
-
-    roll = clamp(horiz * SHO_ROLL_SCALE, 0, 180)
-    # 어깨 상하(pitch): 위로 든 것 + 앞으로 뻗은 것
-    lift = clamp((vert_up * 0.5 + foreshort * 1.2 + 0.2) * SHO_PITCH_SCALE, 0, 90)
-    bend = clamp(180 - angle_at(S, E, Wr), 0, 130)
-    return lift, roll, bend
-
-
-def compute_servo_angles(lm, w, h):
+def compute_servo_angles(lm, world_lm, w, h):
     def pt(i):
         return (lm[i].x * w, lm[i].y * h)
 
+    def visible(i):
+        return lm[i].visibility >= MIN_VISIBILITY
+
+    if not (visible(11) and visible(12)):
+        return {}
     eps = 1e-6
     Ls, Rs = pt(11), pt(12)              # 어깨 L/R
-    Le, Re = pt(13), pt(14)              # 팔꿈치
-    Lw, Rw = pt(15), pt(16)              # 손목
     Lh, Rh = pt(23), pt(24)             # 엉덩이
     nose = pt(0)
     sho_w = math.hypot(Ls[0] - Rs[0], Ls[1] - Rs[1]) + eps
@@ -98,25 +102,43 @@ def compute_servo_angles(lm, w, h):
     # 허리 좌우 기울기 (정면=94 기준, 좌우 대칭 8~180)
     waist = clamp(94 + (midS[0] - midH[0]) / sho_w * WAIST_SCALE, 8, 180)
 
-    r_lift, r_roll, r_bend = _arm(Rs, Re, Rw, "r")   # 사람 오른팔
-    l_lift, l_roll, l_bend = _arm(Ls, Le, Lw, "l")   # 사람 왼팔
-
     if FLIP_LEFT_RIGHT:
-        r_lift, r_roll, r_bend, l_lift, l_roll, l_bend = \
-            l_lift, l_roll, l_bend, r_lift, r_roll, r_bend
         head = clamp(2 * 98 - head, 17, 179)
         waist = clamp(2 * 94 - waist, 8, 180)
+    targets = {}
+    if visible(0):
+        targets[0] = int(head)
+    if visible(23) and visible(24):
+        targets[1] = int(waist)
+    if world_lm is None:
+        return targets
 
-    return {
-        0: int(head),                          # 머리
-        1: int(waist),                         # 허리
-        2: int(clamp(90 + r_lift, 0, 180)),    # R 어깨 상하
-        3: int(clamp(0 + r_roll, 0, 180)),     # R 어깨 벌림 (home 0)
-        4: int(clamp(0 + r_bend, 0, 130)),     # R 팔꿈치
-        5: int(clamp(90 - l_lift, 0, 180)),    # L 어깨 상하 (거울)
-        6: int(clamp(180 - l_roll, 0, 180)),   # L 어깨 벌림 (home 180)
-        7: int(clamp(180 - l_bend, 70, 180)),  # L 팔꿈치 (거울)
-    }
+    # 미터 단위의 xyz를 사용한다. 정면에서 카메라 쪽이 -Z.
+    world = np.array([(p.x, p.y, p.z) for p in world_lm], dtype=float)
+    right = world[12] - world[11]
+    right[1] = 0
+    width = np.linalg.norm(right)
+    if not np.isfinite(width) or width < 0.08:
+        return targets
+    right /= width
+    forward = np.array([right[2], 0.0, -right[0]])
+    if forward[2] > 0:
+        forward *= -1
+    for shoulder, axis in ((12, right), (11, -right)):
+        elbow, wrist = shoulder + 2, shoulder + 4
+        if not visible(elbow) or not np.isfinite(world[elbow]).all():
+            continue
+        pitch, roll, bend = _arm(world, shoulder, elbow, wrist, axis, forward)
+        if pitch is None:
+            continue
+        robot_right = (shoulder == 12) != FLIP_LEFT_RIGHT
+        ch, sign = (2, 1) if robot_right else (5, -1)
+        targets[ch] = round(clamp(HOME[ch] + sign * pitch, 0, 180))
+        targets[ch + 1] = round(clamp(HOME[ch + 1] + sign * roll, 0, 180))
+        if visible(wrist) and bend is not None:
+            targets[ch + 2] = round(clamp(bend, 0, 130) if robot_right
+                                    else clamp(180 - bend, 70, 180))
+    return targets
 
 
 def find_port():
@@ -140,7 +162,7 @@ def find_port():
     return ports[0].device
 
 
-def main():
+def open_serial():
     port = find_port()
     print(f"'{port}' 연결 중...")
     try:
@@ -160,14 +182,24 @@ def main():
     time.sleep(2.0)   # 보드 안정화 대기
     ser.reset_input_buffer()
     ser.reset_output_buffer()
-    print("연결됨! 웹캠 여는 중...")
+    return ser
 
+
+def main():
+    parser = argparse.ArgumentParser(description="HELIOS USB mirror")
+    parser.add_argument("--model", choices=("lite", "full"), default="full")
+    parser.add_argument("--preview", action="store_true", help="Camera only, no serial output")
+    args = parser.parse_args()
+    ser = None if args.preview else open_serial()
+    if not args.preview and ser is None:
+        return
     cap = cv2.VideoCapture(0, cv2.CAP_DSHOW)
     if not cap.isOpened():
         cap = cv2.VideoCapture(0)
     if not cap.isOpened():
         print("!! 웹캠을 못 엶. 다른 프로그램(줌 등)이 쓰는지 확인.")
-        ser.close()
+        if ser is not None:
+            ser.close()
         return
     # 성능: 해상도 낮추고 버퍼 최소화 (끊김 방지)
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
@@ -175,11 +207,12 @@ def main():
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     print("웹캠 시작! (창에서 q 로 종료)")
 
-    pose = mp_pose.Pose(model_complexity=0,
+    pose = mp_pose.Pose(model_complexity=int(args.model == "full"),
                         min_detection_confidence=0.5,
                         min_tracking_confidence=0.5)
-    # 차렷(홈) 자세 — 미러링 꺼져 있을 때 이 값으로 보냄 (helios_mirror.ino 상체와 동일)
-    HOME = {0: 98, 1: 94, 2: 94, 3: 5, 4: 0, 5: 90, 6: 178, 7: 180}
+    last_seen = {ch: 0.0 for ch in HOME}
+    previous = time.monotonic()
+    fps = 0.0
     smoothed = dict(HOME)
     mirroring = True           # 시작부터 따라하기 ON (w 키로 잠깐 멈췄다 켤 수 있음)
     interval = 1.0 / SEND_HZ
@@ -198,16 +231,26 @@ def main():
             mp_draw.draw_landmarks(frame, res.pose_landmarks,
                                    mp_pose.POSE_CONNECTIONS)
 
-        # 미러링 ON → 자세 따라감 / OFF → 차렷(HOME) 유지
+        now = time.monotonic()
+        fps = 0.9 * fps + 0.1 / max(now - previous, 0.001)
+        previous = now
+        targets = {}
         if mirroring and res.pose_landmarks:
-            targets = compute_servo_angles(res.pose_landmarks.landmark, w, h)
-        else:
-            targets = HOME
-        for ch, val in targets.items():
+            world = res.pose_world_landmarks
+            targets = compute_servo_angles(res.pose_landmarks.landmark,
+                                           world.landmark if world else None, w, h)
+        # 잠깐 가려진 관절은 유지하고, 0.3초 이상 놓치면 그 관절만 홈으로 복귀.
+        for ch, home in HOME.items():
+            if ch in targets:
+                last_seen[ch] = now
+                val = targets[ch]
+            elif mirroring and now - last_seen[ch] < 0.3:
+                continue
+            else:
+                val = home
             smoothed[ch] = smoothed[ch] * SMOOTH + val * (1 - SMOOTH)
 
-        now = time.time()
-        if now - last >= interval:
+        if ser is not None and now - last >= interval:
             last = now
             msg = ",".join(f"{ch}:{int(a)}" for ch, a in smoothed.items())
             try:
@@ -219,6 +262,11 @@ def main():
         color = (0, 255, 0) if mirroring else (0, 180, 255)
         cv2.putText(frame, label, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2)
 
+        mode = "PREVIEW" if args.preview else "USB"
+        right = str(targets[4]) if 4 in targets else "--"
+        left = str(180 - targets[7]) if 7 in targets else "--"
+        info = f"{mode} {args.model} {fps:.1f} FPS | Elbow R {right} L {left}"
+        cv2.putText(frame, info, (10, 58), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 220, 255), 2)
         cv2.imshow("HELIOS mirror (w=toggle, q=quit)", frame)
         key = cv2.waitKey(1) & 0xFF
         if key == ord('q'):
@@ -228,7 +276,9 @@ def main():
 
     cap.release()
     cv2.destroyAllWindows()
-    ser.close()
+    pose.close()
+    if ser is not None:
+        ser.close()
     print("종료.")
 
 
